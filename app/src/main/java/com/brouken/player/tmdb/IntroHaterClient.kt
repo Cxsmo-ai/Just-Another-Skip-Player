@@ -73,7 +73,7 @@ class IntroHaterClient(private val apiKey: String) {
         DebugLogger.log(TAG, "╚═══════════════════════════════════════════════════════════════╝")
         DebugLogger.log(TAG, "  URL: $url")
         DebugLogger.log(TAG, "  Video ID: $videoId")
-        DebugLogger.log(TAG, "  API Key: ${apiKey.take(10)}...${apiKey.takeLast(4)}")
+        DebugLogger.log(TAG, "  API Key: ${if (apiKey.isNotBlank()) "[REDACTED]" else "EMPTY"}")
         
         return try {
             val request = Request.Builder()

@@ -273,14 +273,20 @@ object TraktClient {
         DebugLogger.log(TAG, "  Season: ${season ?: "NULL"}")
         DebugLogger.log(TAG, "  Episode: ${episode ?: "NULL"}")
         DebugLogger.log(TAG, "  Progress: $progress%")
-        DebugLogger.log(TAG, "  Access Token: ${if (accessToken.isNotBlank()) "${accessToken.take(10)}..." else "EMPTY"}")
-        DebugLogger.log(TAG, "  Client ID: ${if (clientId.isNotBlank()) "${clientId.take(10)}..." else "EMPTY"}")
+        DebugLogger.log(TAG, "  Access Token: ${if (accessToken.isNotBlank()) "[REDACTED]" else "EMPTY"}")
+        DebugLogger.log(TAG, "  Client ID: ${if (clientId.isNotBlank()) "SET" else "EMPTY"}")
         
         // Skip if no valid IDs
         if (imdbId.isNullOrBlank() && tmdbId == null) {
             DebugLogger.log(TAG, "╔══════════════════════════════════════════════════════════════════╗")
             DebugLogger.log(TAG, "║  ERROR: No valid IMDB or TMDB ID - CANNOT SCROBBLE!              ║")
             DebugLogger.log(TAG, "╚══════════════════════════════════════════════════════════════════╝")
+            return null
+        }
+
+        // Never manufacture S01E01. An incomplete episode identity is ambiguous.
+        if (mediaType == TraktMediaType.EPISODE && (season == null || episode == null)) {
+            DebugLogger.log(TAG, "Skipping ambiguous episode scrobble: season/episode missing")
             return null
         }
         
@@ -341,7 +347,7 @@ object TraktClient {
         val ids = mutableListOf<String>()
         imdbId?.let { ids.add(""""imdb":"$it"""") }
         tmdbId?.let { ids.add(""""tmdb":$it""") }
-        return """{"show":{"ids":{${ids.joinToString(",")}}},"episode":{"season":${season ?: 1},"number":${episode ?: 1}},"progress":$progress}"""
+        return """{"show":{"ids":{${ids.joinToString(",")}}},"episode":{"season":$season,"number":$episode},"progress":$progress}"""
     }
 
     // ==================== SYNC / PLAYBACK ====================

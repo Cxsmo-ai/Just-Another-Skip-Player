@@ -23,6 +23,10 @@ class TraktScrobbleManager(
     companion object {
         private const val TAG = "TraktScrobble"
         private const val PROGRESS_UPDATE_INTERVAL_MS = 15 * 60 * 1000L  // 15 minutes
+
+        internal fun resolveImdbId(current: String?, incoming: String?, explicit: Boolean): String? {
+            return if (explicit) current else incoming ?: current
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -35,10 +39,14 @@ class TraktScrobbleManager(
     private var currentEpisode: Int? = null
     private var currentMediaType: TraktMediaType = TraktMediaType.MOVIE
     private var currentTitle: String = ""
+    /** Flag true if an explicit IMDb ID was provided from an intent (e.g., tt1760454). Prevent async overwrite. */
+    private var explicitImdbIdProvided: Boolean = false
     
     // State tracking
     private var isTracking = false
     private var lastAction: String? = null
+    /** Only show "Tracking" toast once per media session (not on every resume) */
+    private var hasShownTrackingToast = false
     
     // Progress timer
     private var progressRunnable: Runnable? = null
@@ -46,14 +54,19 @@ class TraktScrobbleManager(
     /**
      * Set the current media to track
      * Call this before starting playback
+     *
+     * @param explicitImdbId true when IMDB ID came from an explicit intent/URL parameter
+     *   (e.g., "tt1760454"). Explicit IDs must never be overwritten by async Cinemeta lookups.
      */
     fun setMedia(
         imdbId: String?,
         tmdbId: Int?,
         title: String,
         season: Int? = null,
-        episode: Int? = null
+        episode: Int? = null,
+        explicitImdbId: Boolean = false
     ) {
+        explicitImdbIdProvided = explicitImdbId
         currentImdbId = imdbId
         currentTmdbId = tmdbId
         currentTitle = title
@@ -64,20 +77,31 @@ class TraktScrobbleManager(
         } else {
             TraktMediaType.MOVIE
         }
-        DebugLogger.log(TAG, "Media set: $title (IMDB: $imdbId, TMDB: $tmdbId, S${season}E${episode})")
+        DebugLogger.log(TAG, "Media set: $title (IMDB: $imdbId, TMDB: $tmdbId, S${season ?: "?"}E${episode ?: "?"}, explicit=$explicitImdbId)")
     }
 
+    /**
+     * Resolve the authoritative IMDB ID when async lookups are available.
+     * If an explicit IMDb ID was provided from an intent (e.g., tt1760454), it takes
+     * priority and overrides any incoming ID. If the current ID is null the incoming
+     * one fills the gap. If neither is available the result is null.
+     */
     /**
      * Update IMDB ID after async resolution (e.g., from Cinemeta)
      * Call this when IMDB ID becomes available after initial playback start
      */
     fun updateImdbId(imdbId: String?, title: String? = null) {
+        val resolvedImdbId = resolveImdbId(currentImdbId, imdbId, explicitImdbIdProvided)
+        if (resolvedImdbId == currentImdbId && imdbId != currentImdbId) {
+            DebugLogger.log(TAG, "Ignoring async IMDB update because an explicit ID is authoritative")
+            return
+        }
         DebugLogger.log(TAG, "╔══════════════════════════════════════════════════════════════════╗")
         DebugLogger.log(TAG, "║  IMDB ID UPDATED (from Cinemeta)                                 ║")
         DebugLogger.log(TAG, "╚══════════════════════════════════════════════════════════════════╝")
         DebugLogger.log(TAG, "  Old IMDB: $currentImdbId → New IMDB: $imdbId")
         
-        currentImdbId = imdbId
+        currentImdbId = resolvedImdbId
         if (title != null && title.isNotBlank()) {
             currentTitle = title
             DebugLogger.log(TAG, "  Title updated: $currentTitle")
@@ -123,8 +147,11 @@ class TraktScrobbleManager(
         
         isTracking = true
         
-        // Always show toast when tracking starts
-        showToast("📺 Tracking: $currentTitle")
+        // Only show tracking toast once per media session (not on every resume)
+        if (!hasShownTrackingToast) {
+            showToast("📺 Tracking: $currentTitle")
+            hasShownTrackingToast = true
+        }
         
         // Only make API call if we have valid IDs
         if (!canScrobble()) {
@@ -163,9 +190,6 @@ class TraktScrobbleManager(
              DebugLogger.log(TAG, "Skipping pause - not currently tracking")
              return
         }
-
-        // Always show toast
-        showToast("⏸️ Progress saved")
 
         if (!canScrobble()) {
              DebugLogger.log(TAG, "Skipping pause API call - cannot scrobble")
@@ -218,6 +242,8 @@ class TraktScrobbleManager(
 
         stopProgressTimer()
         isTracking = false
+        // Reset tracking toast flag for next media
+        hasShownTrackingToast = false
 
         if (!canScrobble()) {
              DebugLogger.log(TAG, "Skipping stop API call - cannot scrobble")
@@ -238,9 +264,8 @@ class TraktScrobbleManager(
                 // Show specific toast based on action
                 if (showToasts) {
                     mainHandler.post {
-                       when (response.action) {
+                        when (response.action) {
                             "scrobble" -> Toast.makeText(context, "✓ Scrobbled to Trakt", Toast.LENGTH_SHORT).show()
-                            "pause" -> Toast.makeText(context, "Progress saved", Toast.LENGTH_SHORT).show()
                             else -> DebugLogger.log(TAG, "Stop action: ${response.action}")
                         }
                     }
@@ -315,6 +340,10 @@ class TraktScrobbleManager(
         if (clientId.isBlank()) {
              DebugLogger.log(TAG, "  NO: Client ID is blank")
              return false
+        }
+        if (currentMediaType == TraktMediaType.EPISODE && (currentSeason == null || currentEpisode == null)) {
+            DebugLogger.log(TAG, "  NO: Episode identification is incomplete")
+            return false
         }
         if (currentImdbId.isNullOrBlank() && currentTmdbId == null) {
             DebugLogger.log(TAG, "  NO: No IMDB or TMDB ID (Imdb: $currentImdbId, Tmdb: $currentTmdbId)")
