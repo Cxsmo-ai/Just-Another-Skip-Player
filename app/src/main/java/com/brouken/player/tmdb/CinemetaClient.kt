@@ -13,6 +13,17 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 /**
+ * Normalizes a title string for comparison purposes.
+ * Removes non-alphanumeric characters, normalizes case, and collapses whitespace.
+ */
+private fun normalizeTitle(title: String): String {
+    return title.lowercase()
+        .replace(Regex("""[^a-z0-9]"""), " ")
+        .replace(Regex("""\s+"""), " ")
+        .trim()
+}
+
+/**
  * Client for Stremio Cinemeta addon API
  * 
  * Cinemeta provides IMDB IDs for movies and series without requiring an API key.
@@ -22,6 +33,9 @@ import java.util.concurrent.TimeUnit
  * - Meta: /meta/{type}/{imdbId}.json
  */
 class CinemetaClient {
+    enum class MediaType { MOVIE, SERIES }
+
+    data class Identification(val imdbId: String, val mediaType: MediaType)
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
@@ -80,31 +94,20 @@ class CinemetaClient {
                                 // Extract year from releaseInfo (e.g. "2008-2013" -> 2008, "2023" -> 2023)
                                 val metaYear = releaseInfo.take(4).toIntOrNull()
                                 
-                                var score = 0
-                                
-                                // 1. Year Match (High Priority)
-                                if (year != null && metaYear != null) {
-                                    if (metaYear == year) {
-                                        score += 100
-                                    } else if (kotlin.math.abs(metaYear - year) <= 1) {
-                                        score += 50
-                                    }
-                                }
-                                
-                                // 2. Title Match
-                                val normTitle = title.lowercase()
-                                val normQuery = query.lowercase()
-                                if (normTitle == normQuery) {
-                                    score += 30
-                                } else if (normTitle.contains(normQuery)) {
-                                    score += 10
-                                }
-                                
-                                // Default score for first result if no year provided
-                                if (year == null && score == 0) {
-                                    score = 1 // Basic score for existence
-                                }
-                                
+                                val normTitle = normalizeTitle(title)
+                                val normQuery = normalizeTitle(query)
+
+                                // Identification fallback must match the complete title. A year
+                                // alone is insufficient (for example, many unrelated 2026 titles).
+                                if (normTitle != normQuery) continue
+
+                                // When a year is available, require it too. Do not silently select
+                                // another adaptation with the same title from a different year.
+                                if (year != null && metaYear != year) continue
+
+                                var score = 100
+                                if (year != null) score += 100
+
                                 if (score > bestScore) {
                                     bestScore = score
                                     bestId = id
@@ -156,5 +159,60 @@ class CinemetaClient {
             e.printStackTrace()
             null
         }
+    }
+
+    /**
+     * Validate media type and IMDb ID via Cinemeta metadata endpoint.
+     * If expected title/year are supplied, metadata must match them. This rejects
+     * Cinemeta's empty placeholder records for unknown or stale IMDb IDs.
+     */
+    fun validateImdbId(
+        baseUrl: String,
+        imdbId: String,
+        expectedTitle: String? = null,
+        expectedYear: Int? = null
+    ): Identification? {
+        return try {
+            val movieMeta = getMeta(baseUrl, "movie", imdbId)
+            if (matchesExpectedMetadata(movieMeta, expectedTitle, expectedYear)) {
+                return Identification(imdbId, MediaType.MOVIE)
+            }
+
+            val seriesMeta = getMeta(baseUrl, "series", imdbId)
+            if (matchesExpectedMetadata(seriesMeta, expectedTitle, expectedYear)) {
+                return Identification(imdbId, MediaType.SERIES)
+            }
+
+            null
+        } catch (e: Exception) {
+            e.printStackTrace()
+            null
+        }
+    }
+
+    private fun matchesExpectedMetadata(
+        meta: JsonObject?,
+        expectedTitle: String?,
+        expectedYear: Int?
+    ): Boolean {
+        if (meta == null) return false
+        if (expectedTitle == null && expectedYear == null) return true
+
+        val metaTitle = meta["name"]?.jsonPrimitive?.contentOrNull
+            ?: meta["title"]?.jsonPrimitive?.contentOrNull
+            ?: return false
+        if (expectedTitle != null && normalizeTitle(metaTitle) != normalizeTitle(expectedTitle)) {
+            return false
+        }
+
+        if (expectedYear != null) {
+            val metaYear = meta["year"]?.jsonPrimitive?.contentOrNull?.take(4)?.toIntOrNull()
+                ?: meta["releaseInfo"]?.jsonPrimitive?.contentOrNull?.take(4)?.toIntOrNull()
+                ?: meta["released"]?.jsonPrimitive?.contentOrNull?.take(4)?.toIntOrNull()
+                ?: return false
+            if (metaYear != expectedYear) return false
+        }
+
+        return true
     }
 }

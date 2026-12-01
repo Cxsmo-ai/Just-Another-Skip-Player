@@ -56,7 +56,7 @@ class IntroDBClient {
         val cleanApiKey = apiKey.trim()
         DebugLogger.log("IntroDB", "API Key received length: ${apiKey.length}")
         DebugLogger.log("IntroDB", "API Key trimmed length: ${cleanApiKey.length}")
-        DebugLogger.log("IntroDB", "API Key preview: ${cleanApiKey.take(15)}...")
+        DebugLogger.log("IntroDB", "API Key: ${if (cleanApiKey.isNotEmpty()) "[REDACTED]" else "EMPTY"}")
         DebugLogger.log("IntroDB", "API Key starts with 'idb_': ${cleanApiKey.startsWith("idb_")}")
         
         if (cleanApiKey.isEmpty()) {
@@ -91,7 +91,7 @@ class IntroDBClient {
             val requestBody = bodyJson.toRequestBody("application/json".toMediaType())
             
             DebugLogger.log("IntroDB", "POST to: $API_URL")
-            DebugLogger.log("IntroDB", "Header X-API-Key: ${cleanApiKey.take(15)}...${cleanApiKey.takeLast(4)}")
+            DebugLogger.log("IntroDB", "Header X-API-Key: [REDACTED]")
             
             val request = Request.Builder()
                 .url(API_URL)

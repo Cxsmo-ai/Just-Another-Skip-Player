@@ -63,16 +63,16 @@ object NameCleaner {
 
     data class CleanResult(
         val showName: String,
-        val season: Int,
-        val episode: Int,
+        val season: Int?,
+        val episode: Int?,
         val year: Int? = null,
         val isAnime: Boolean = false
     )
 
     fun clean(filename: String): CleanResult {
         var name = filename
-        var season = 1
-        var episode = 1
+        var season: Int? = null
+        var episode: Int? = null
         var year: Int? = null
         var isAnime = false
 
@@ -172,22 +172,22 @@ object NameCleaner {
         // Remove file extensions
         val beforeExt = name
         name = name.replace(Regex("\\.(mkv|mp4|avi|webm|mov)$", RegexOption.IGNORE_CASE), "")
-        DebugLogger.log("NameCleaner", "  4a. Removed extension: '$beforeExt' ’ '$name'")
+        DebugLogger.log("NameCleaner", "  4a. Removed extension: '$beforeExt' ï¿½ '$name'")
         
         // Replace dots/underscores with spaces
         val beforeDots = name
         name = name.replace(".", " ").replace("_", " ")
-        DebugLogger.log("NameCleaner", "  4b. Dots/underscores ’ spaces: '$beforeDots' ’ '$name'")
+        DebugLogger.log("NameCleaner", "  4b. Dots/underscores ï¿½ spaces: '$beforeDots' ï¿½ '$name'")
         
         // Collapse multiple spaces
         val beforeSpaces = name
         name = name.replace(Regex("\\s+"), " ").trim()
-        DebugLogger.log("NameCleaner", "  4c. Collapsed spaces: '$beforeSpaces' ’ '$name'")
+        DebugLogger.log("NameCleaner", "  4c. Collapsed spaces: '$beforeSpaces' ï¿½ '$name'")
         
         // Remove trailing hyphens
         val beforeHyphens = name
         name = name.replace(Regex("[-]+$"), "").trim()
-        DebugLogger.log("NameCleaner", "  4d. Removed trailing hyphens: '$beforeHyphens' ’ '$name'")
+        DebugLogger.log("NameCleaner", "  4d. Removed trailing hyphens: '$beforeHyphens' ï¿½ '$name'")
         
         DebugLogger.log("NameCleaner", "========================================")
         DebugLogger.log("NameCleaner", "FINAL RESULT: '$name' S$season E$episode")

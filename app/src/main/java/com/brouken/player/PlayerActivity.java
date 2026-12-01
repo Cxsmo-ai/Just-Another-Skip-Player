@@ -248,13 +248,17 @@ public class PlayerActivity extends Activity {
     private Runnable skipRunnable;
     private ExecutorService bgExecutor = Executors.newSingleThreadExecutor();
     private String currentImdbId = null;
+    private boolean currentImdbIdExplicit = false;
+    private com.brouken.player.tmdb.CinemetaClient.MediaType currentMediaType = null;
+    private int mediaIdentificationGeneration = 0;
+    private boolean mediaIdentificationPending = false;
     private Integer currentMalId = null;
     private String currentUiStyle = null; // Track UI style to detect changes
     
     // IntroDB Submission Fields
     private Button btnMarkStart, btnMarkEnd, btnSubmitIntro;
     private long markedStartMs = -1, markedEndMs = -1;
-    private int currentSeason = 1, currentEpisode = 1;
+    private Integer currentSeason = null, currentEpisode = null;
     private RemoteServer remoteServer;
     
     // Jump Scare Skip
@@ -534,13 +538,14 @@ public class PlayerActivity extends Activity {
                     apiTitle = bundle.getString(API_TITLE);
                     
                     if (bundle.containsKey("imdbId")) {
-                        currentImdbId = bundle.getString("imdbId");
+                        currentImdbId = com.brouken.player.utils.MediaIdentification.INSTANCE.explicitImdbId(bundle.getString("imdbId"));
                     } else if (bundle.containsKey("imdb_id")) {
-                        currentImdbId = bundle.getString("imdb_id");
+                        currentImdbId = com.brouken.player.utils.MediaIdentification.INSTANCE.explicitImdbId(bundle.getString("imdb_id"));
                     } else if (bundle.containsKey("code")) {
                         // Some players use 'code' for IMDB ID
-                        currentImdbId = bundle.getString("code");
+                        currentImdbId = com.brouken.player.utils.MediaIdentification.INSTANCE.explicitImdbId(bundle.getString("code"));
                     }
+                    currentImdbIdExplicit = currentImdbId != null;
                 }
 
                 mPrefs.updateMedia(this, uri, type);
@@ -583,8 +588,11 @@ public class PlayerActivity extends Activity {
 
         Uri currentUri = getIntent().getData();
         if (currentImdbId == null && currentUri != null && currentUri.isHierarchical()) {
-            currentImdbId = currentUri.getQueryParameter("imdbId");
-            if (currentImdbId == null) currentImdbId = currentUri.getQueryParameter("imdb_id");
+            currentImdbId = com.brouken.player.utils.MediaIdentification.INSTANCE.explicitImdbId(currentUri.getQueryParameter("imdbId"));
+            if (currentImdbId == null) {
+                currentImdbId = com.brouken.player.utils.MediaIdentification.INSTANCE.explicitImdbId(currentUri.getQueryParameter("imdb_id"));
+            }
+            currentImdbIdExplicit = currentImdbId != null;
         }
 
         coordinatorLayout = findViewById(R.id.coordinatorLayout);
@@ -1254,6 +1262,17 @@ public class PlayerActivity extends Activity {
                 if (SubtitleUtils.isSubtitle(uri, type)) {
                     handleSubtitles(uri);
                 } else {
+                    resetMediaIdentification();
+                    resetApiAccess();
+                    Bundle bundle = intent.getExtras();
+                    if (bundle != null) {
+                        apiTitle = bundle.getString(API_TITLE);
+                        String suppliedId = bundle.getString("imdbId");
+                        if (suppliedId == null) suppliedId = bundle.getString("imdb_id");
+                        if (suppliedId == null) suppliedId = bundle.getString("code");
+                        currentImdbId = com.brouken.player.utils.MediaIdentification.INSTANCE.explicitImdbId(suppliedId);
+                        currentImdbIdExplicit = currentImdbId != null;
+                    }
                     mPrefs.updateMedia(this, uri, type);
                     searchSubtitles();
                 }
@@ -1264,6 +1283,8 @@ public class PlayerActivity extends Activity {
                 if (text != null) {
                     final Uri parsedUri = Uri.parse(text);
                     if (parsedUri.isAbsolute()) {
+                        resetMediaIdentification();
+                        resetApiAccess();
                         mPrefs.updateMedia(this, parsedUri, null);
                         focusPlay = true;
                         initializePlayer();
@@ -1531,6 +1552,19 @@ public class PlayerActivity extends Activity {
         mPrefs.setPersistent(true);
     }
 
+    /** Reset identity before another video so stale IDs cannot be scrobbled. */
+    void resetMediaIdentification() {
+        currentImdbId = null;
+        currentImdbIdExplicit = false;
+        currentSeason = null;
+        currentEpisode = null;
+        currentMalId = null;
+        currentMediaType = null;
+        mediaIdentificationGeneration++;
+        mediaIdentificationPending = false;
+        releaseTraktScrobbler();
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         try {
@@ -1548,6 +1582,7 @@ public class PlayerActivity extends Activity {
 
         if (requestCode == REQUEST_CHOOSER_VIDEO || requestCode == REQUEST_CHOOSER_VIDEO_MEDIASTORE) {
             if (resultCode == RESULT_OK) {
+                resetMediaIdentification();
                 resetApiAccess();
                 restorePlayState = false;
 
@@ -2095,14 +2130,9 @@ public class PlayerActivity extends Activity {
                         Utils.setOrientation(PlayerActivity.this, mPrefs.orientation);
                     }
 
-                    // Fetch skip data for intro skipping (INDEPENDENT from jumpscare)
-                    DebugLogger.INSTANCE.log("PlayerState", "Checking intro skip preference: " + mPrefs.introSkipEnabled);
-                    if (mPrefs.introSkipEnabled) {
-                        DebugLogger.INSTANCE.log("PlayerState", "Fetching intro skip data...");
-                        fetchSkipData();
-                    } else {
-                        DebugLogger.INSTANCE.log("PlayerState", "Intro skip is disabled, skipping fetch");
-                    }
+                    // Identify media independently from intro skipping. The callback starts
+                    // skip lookup only after the authoritative identity has been established.
+                    identifyCurrentMedia(mPrefs.introSkipEnabled);
                     
                     // Jump Scare feature is disabled/hidden until further notice
                     // DebugLogger.INSTANCE.log("PlayerState", "=== Jump Scare Manager DISABLED ===");
@@ -3392,6 +3422,146 @@ public class PlayerActivity extends Activity {
         */
     }
 
+    /**
+     * Resolve the authoritative media identity independently of intro-skip availability.
+     * Explicit IMDb IDs in the title/intent win over Cinemeta title searches. Asynchronous
+     * lookups are tagged with a generation so they cannot overwrite a newer video's identity.
+     */
+    private void identifyCurrentMedia(final boolean fetchSkipDataAfter) {
+        String title = null;
+        if (apiTitle != null && !apiTitle.isEmpty()) {
+            title = apiTitle;
+        } else if (mPrefs.mediaUri != null) {
+            title = mPrefs.mediaUri.getLastPathSegment();
+        }
+
+        if (title == null || title.isEmpty()) {
+            DebugLogger.INSTANCE.log("MediaId", "No title available for media identification");
+            mediaIdentificationPending = false;
+            if (fetchSkipDataAfter) fetchSkipData();
+            return;
+        }
+
+        final String mediaTitle = title;
+        final com.brouken.player.utils.MediaIdentification.Parsed parsed =
+                com.brouken.player.utils.MediaIdentification.INSTANCE.parse(mediaTitle);
+        final int generation = mediaIdentificationGeneration;
+        mediaIdentificationPending = true;
+
+        DebugLogger.INSTANCE.log("MediaId", "Identifying media: " + mediaTitle);
+        DebugLogger.INSTANCE.log("MediaId", "  Parsed title: " + parsed.getTitle()
+                + ", year: " + parsed.getYear()
+                + ", S/E: " + parsed.getSeason() + "/" + parsed.getEpisode()
+                + ", explicit IMDB: " + parsed.getImdbId());
+
+        bgExecutor.execute(() -> {
+            if (generation != mediaIdentificationGeneration) {
+                DebugLogger.INSTANCE.log("MediaId", "Identification discarded because another video was opened");
+                return;
+            }
+
+            String imdbId = parsed.getImdbId();
+            if (imdbId == null) {
+                imdbId = currentImdbId;
+            }
+            boolean hadExplicitId = parsed.getImdbId() != null || currentImdbIdExplicit;
+            com.brouken.player.tmdb.CinemetaClient.MediaType mediaType = null;
+
+            if (mPrefs.cinemataUrl != null && !mPrefs.cinemataUrl.isEmpty()) {
+                CinemetaClient client = new CinemetaClient();
+                if (imdbId != null) {
+                    // Explicit IDs are authoritative. Cinemeta only validates their media type.
+                    CinemetaClient.Identification validation = client.validateImdbId(
+                            mPrefs.cinemataUrl, imdbId, parsed.getTitle(), parsed.getYear());
+                    if (validation != null) {
+                        mediaType = validation.getMediaType();
+                    } else {
+                        DebugLogger.INSTANCE.log("MediaId", "Explicit IMDB ID could not be validated: " + imdbId
+                                + "; falling back to title/year search");
+                        // Discard the invalid ID. If fallback is ambiguous or finds nothing,
+                        // identification must remain unresolved rather than scrobbling the bad ID.
+                        imdbId = null;
+                        String movieId = client.searchImdbId(mPrefs.cinemataUrl, "movie", parsed.getTitle(), parsed.getYear());
+                        String seriesId = client.searchImdbId(mPrefs.cinemataUrl, "series", parsed.getTitle(), parsed.getYear());
+                        if (movieId != null && seriesId == null) {
+                            imdbId = movieId;
+                            mediaType = CinemetaClient.MediaType.MOVIE;
+                            hadExplicitId = false;
+                        } else if (seriesId != null && movieId == null) {
+                            imdbId = seriesId;
+                            mediaType = CinemetaClient.MediaType.SERIES;
+                            hadExplicitId = false;
+                        } else {
+                            DebugLogger.INSTANCE.log("MediaId", "Ambiguous or no Cinemeta fallback result: movie=" + movieId + ", series=" + seriesId);
+                            hadExplicitId = false;
+                        }
+                    }
+                } else {
+                    // No explicit ID: search both types and accept only an unambiguous match.
+                    String movieId = client.searchImdbId(mPrefs.cinemataUrl, "movie", parsed.getTitle(), parsed.getYear());
+                    String seriesId = client.searchImdbId(mPrefs.cinemataUrl, "series", parsed.getTitle(), parsed.getYear());
+                    if (movieId != null && seriesId == null) {
+                        imdbId = movieId;
+                        mediaType = CinemetaClient.MediaType.MOVIE;
+                    } else if (seriesId != null && movieId == null) {
+                        imdbId = seriesId;
+                        mediaType = CinemetaClient.MediaType.SERIES;
+                    } else if (movieId != null && movieId.equals(seriesId)) {
+                        imdbId = movieId;
+                        DebugLogger.INSTANCE.log("MediaId", "Cinemeta returned the same ID for movie and series; using filename markers");
+                    } else if (movieId != null && seriesId != null) {
+                        DebugLogger.INSTANCE.log("MediaId", "Ambiguous Cinemeta result: movie=" + movieId + ", series=" + seriesId);
+                    }
+                }
+            }
+
+            // After fallback, hadExplicitId tells us whether the final IMDb ID came
+            // from an authoritative explicit source or a resolved search. A fallback
+            // ID is not authoritative so async lookups may still refine it.
+            final boolean explicit = hadExplicitId;
+
+            // A parsed SxxEyy marker is a reliable series signal.
+            if (mediaType == null && parsed.getSeason() != null && parsed.getEpisode() != null) {
+                mediaType = CinemetaClient.MediaType.SERIES;
+            }
+
+            final String resolvedImdbId = imdbId;
+            final com.brouken.player.tmdb.CinemetaClient.MediaType resolvedType = mediaType;
+
+            runOnUiThread(() -> {
+                if (generation != mediaIdentificationGeneration) {
+                    DebugLogger.INSTANCE.log("MediaId", "Resolved identity discarded because another video was opened");
+                    return;
+                }
+
+                currentImdbId = resolvedImdbId;
+                currentImdbIdExplicit = explicit;
+                currentSeason = parsed.getSeason();
+                currentEpisode = parsed.getEpisode();
+                currentMediaType = resolvedType;
+                mediaIdentificationPending = false;
+
+                DebugLogger.INSTANCE.log("MediaId", "Resolved: IMDB=" + resolvedImdbId
+                        + ", type=" + resolvedType + ", title='" + parsed.getTitle() + "'");
+
+                if (traktScrobbler != null) {
+                    traktScrobbler.setMedia(
+                            resolvedImdbId,
+                            null,
+                            parsed.getTitle(),
+                            resolvedType == com.brouken.player.tmdb.CinemetaClient.MediaType.SERIES ? parsed.getSeason() : null,
+                            resolvedType == com.brouken.player.tmdb.CinemetaClient.MediaType.SERIES ? parsed.getEpisode() : null,
+                            explicit
+                    );
+                } else if (player != null && player.isPlaying()) {
+                    initTraktScrobbler();
+                }
+
+                if (fetchSkipDataAfter) fetchSkipData();
+            });
+        });
+    }
+
     private void fetchSkipData() {
         // Reset skip state for new media
         hasSkippedIntro = false;
@@ -3399,6 +3569,13 @@ public class PlayerActivity extends Activity {
         currentSkipSegments = null;
         if (buttonSkipIntro != null) {
             buttonSkipIntro.setVisibility(View.GONE);
+        }
+
+        // Intro-skip databases are episode-oriented. Movies must not be queried
+        // with synthetic S0E0 values, which previously caused bogus IntroDB calls.
+        if (currentMediaType == com.brouken.player.tmdb.CinemetaClient.MediaType.MOVIE) {
+            DebugLogger.INSTANCE.log("SkipData", "Movie detected - skipping episode-oriented intro lookup");
+            return;
         }
 
         // Get media title from various sources
@@ -3423,38 +3600,17 @@ public class PlayerActivity extends Activity {
                 com.brouken.player.utils.NameCleaner.CleanResult cleanResult = 
                     com.brouken.player.utils.NameCleaner.INSTANCE.clean(mediaTitle);
                 
-                int season = cleanResult.getSeason();
-                int episode = cleanResult.getEpisode();
+                Integer season = cleanResult.getSeason();
+                Integer episode = cleanResult.getEpisode();
                 String showName = cleanResult.getShowName();
                 boolean parsed = true; // NameCleaner always returns defaults if not found
 
                 DebugLogger.INSTANCE.log("SkipData", "Cleaned show name: '" + showName + "' S" + season + "E" + episode);
 
-                // ID Resolution: Use Cinemeta (Stremio ID provider) for IMDB IDs
+                // Identification happens independently before intro-skip lookup.
+                // Never overwrite an explicit or validated identifier here.
                 String resolvedImdbId = currentImdbId;
                 Integer resolvedMalId = currentMalId;
-                
-                // Priority 1: Cinemeta (Unified Stremio Metadata)
-                if (resolvedImdbId == null && mPrefs.cinemataUrl != null && !mPrefs.cinemataUrl.isEmpty()) {
-                    DebugLogger.INSTANCE.log("SkipData", "Using Cinemeta to resolve IMDB ID for: " + showName + " (Year: " + cleanResult.getYear() + ")");
-                    CinemetaClient cinemataClient = new CinemetaClient();
-                    // Pass verified year for accurate scoring matching
-                    String cinemataImdb = cinemataClient.searchImdbId(mPrefs.cinemataUrl, "series", showName, cleanResult.getYear());
-                    
-                    if (cinemataImdb != null && !cinemataImdb.isEmpty()) {
-                        resolvedImdbId = cinemataImdb;
-                        DebugLogger.INSTANCE.log("SkipData", "Cinemeta resolved IMDB: " + resolvedImdbId);
-                        
-                        // Update Trakt scrobbler with resolved IMDB ID
-                        final String finalImdbId = resolvedImdbId;
-                        final String finalTitle = showName;
-                        runOnUiThread(() -> updateTraktImdbId(finalImdbId, finalTitle));
-                    } else {
-                        DebugLogger.INSTANCE.log("SkipData", "Cinemeta returned no results for: " + showName);
-                    }
-                } else if (resolvedImdbId == null) {
-                    DebugLogger.INSTANCE.log("SkipData", "No Cinemeta URL configured");
-                }
                 
                 // Priority 3: Jikan API for MAL ID (for AniSkip - anime only, no API key needed)
                 if (resolvedMalId == null) {
@@ -3476,12 +3632,19 @@ public class PlayerActivity extends Activity {
                 final String debugShow = showName;
                 runOnUiThread(() -> {
                     if (debugImdb != null && !debugImdb.isEmpty()) {
-                        Toast.makeText(PlayerActivity.this, 
-                            "🔍 IMDB: " + debugImdb + " (S" + season + "E" + episode + ")", 
-                            Toast.LENGTH_SHORT).show();
+                        // Validate that debugImdb is a proper IMDb ID (tt followed by 7-10 digits)
+                        if (debugImdb != null && !debugImdb.isEmpty() && debugImdb.matches("(?i)\\btt\\d{7,10}\\b")) {
+                            Toast.makeText(PlayerActivity.this,
+                                "🔍 IMDB: " + debugImdb + " (S" + season + "E" + episode + ")",
+                                Toast.LENGTH_SHORT).show();
+                        } else {
+                            Toast.makeText(PlayerActivity.this,
+                                "⚠️ No IMDB ID found for: " + debugShow,
+                                Toast.LENGTH_LONG).show();
+                        }
                     } else {
-                        Toast.makeText(PlayerActivity.this, 
-                            "⚠️ No IMDB ID found for: " + debugShow, 
+                        Toast.makeText(PlayerActivity.this,
+                            "⚠️ No IMDB ID found for: " + debugShow,
                             Toast.LENGTH_LONG).show();
                     }
                 });
@@ -3495,9 +3658,10 @@ public class PlayerActivity extends Activity {
                 // Jump Scare Manager - DISABLED/HIDDEN (removed all init code and logs)
                 
 
-                // Try to get skip times
-                final int finalSeason = season;
-                final int finalEpisode = episode;
+                // Skip APIs are episode-oriented. Unknown season/episode values are not
+                // manufactured; use zero only as their existing "not applicable" input.
+                final int finalSeason = season != null ? season : 0;
+                final int finalEpisode = episode != null ? episode : 0;
                 final String finalImdbId = resolvedImdbId;
                 final String finalShowName = showName;
                 final String episodeName = "Episode " + episode; // Simple episode name for AnimeSkip
@@ -3515,8 +3679,8 @@ public class PlayerActivity extends Activity {
                 List<Pair<Double, Double>> segments = skipManager.getSkipTimes(
                     resolvedMalId, 
                     resolvedImdbId, 
-                    season, 
-                    episode,
+                    finalSeason,
+                    finalEpisode,
                     finalShowName,           // for AnimeSkip
                     episodeName,             // for AnimeSkip
                     mPrefs.introHaterApiKey, // for IntroHater
@@ -3778,6 +3942,10 @@ public class PlayerActivity extends Activity {
             Toast.makeText(this, "No IMDB ID available", Toast.LENGTH_SHORT).show();
             return;
         }
+        if (currentSeason == null || currentEpisode == null) {
+            Toast.makeText(this, "Season and episode are unknown", Toast.LENGTH_SHORT).show();
+            return;
+        }
         if (markedStartMs < 0 || markedEndMs <= markedStartMs) {
             Toast.makeText(this, "Invalid start/end points", Toast.LENGTH_SHORT).show();
             return;
@@ -3853,13 +4021,23 @@ public class PlayerActivity extends Activity {
         com.brouken.player.utils.NameCleaner.CleanResult cleanResult = 
             com.brouken.player.utils.NameCleaner.INSTANCE.clean(rawTitle);
         String title = cleanResult.getShowName();
-        int season = currentSeason > 0 ? currentSeason : cleanResult.getSeason();
-        int episode = currentEpisode > 0 ? currentEpisode : cleanResult.getEpisode();
+        Integer season = currentSeason != null ? currentSeason : cleanResult.getSeason();
+        Integer episode = currentEpisode != null ? currentEpisode : cleanResult.getEpisode();
         
         DebugLogger.INSTANCE.log("Trakt", "  Raw title: " + rawTitle);
         DebugLogger.INSTANCE.log("Trakt", "  Clean title: " + title);
         DebugLogger.INSTANCE.log("Trakt", "  Season: " + season + ", Episode: " + episode);
         
+        // Do not scrobble while identification is pending or ambiguous. Movies require
+        // Cinemeta movie validation; episodes require a validated series plus S/E markers.
+        boolean identifiedMovie = currentMediaType == com.brouken.player.tmdb.CinemetaClient.MediaType.MOVIE;
+        boolean identifiedEpisode = currentMediaType == com.brouken.player.tmdb.CinemetaClient.MediaType.SERIES
+                && season != null && episode != null;
+        if (mediaIdentificationPending || currentImdbId == null || (!identifiedMovie && !identifiedEpisode)) {
+            DebugLogger.INSTANCE.log("Trakt", "Skipping ambiguous media identification");
+            return;
+        }
+
         // Create scrobbler
         traktScrobbler = new TraktScrobbleManager(
             this,
@@ -3873,55 +4051,15 @@ public class PlayerActivity extends Activity {
             currentImdbId,
             null, // TMDB ID not always available
             title,  // Use cleaned title, not raw filename
-            season,
-            episode
+            identifiedEpisode ? season : null,
+            identifiedEpisode ? episode : null,
+            currentImdbIdExplicit
         );
         
-        DebugLogger.INSTANCE.log("Trakt", "Scrobbler initialized for: " + title + " S" + season + "E" + episode);
+        DebugLogger.INSTANCE.log("Trakt", "Scrobbler initialized for: " + title + " S" + (season != null ? season : "?") + "E" + (episode != null ? episode : "?"));
         Toast.makeText(this, "Trakt: " + title, Toast.LENGTH_SHORT).show();
         
-        // If IMDB ID is null, fetch it asynchronously via Cinemeta
-        // This is needed when intro skip is disabled
-        if (currentImdbId == null && traktScrobbler != null) {
-            DebugLogger.INSTANCE.log("Trakt", "IMDB ID is null - fetching via Cinemeta for Trakt...");
-            fetchTraktImdbIdAsync(title, season, episode);
-        }
-    }
-    
-    /**
-     * Fetch IMDB ID for Trakt asynchronously via Cinemeta
-     * This runs independently of intro skip to ensure Trakt always works
-     */
-    private void fetchTraktImdbIdAsync(final String showName, final int season, final int episode) {
-        if (mPrefs.cinemataUrl == null || mPrefs.cinemataUrl.isEmpty()) {
-            DebugLogger.INSTANCE.log("Trakt", "No Cinemeta URL configured - cannot resolve IMDB ID");
-            return;
-        }
-        
-        bgExecutor.execute(() -> {
-            try {
-                DebugLogger.INSTANCE.log("Trakt", "╔══════════════════════════════════════════════════════════════════╗");
-                DebugLogger.INSTANCE.log("Trakt", "║  FETCHING IMDB ID FOR TRAKT (via Cinemeta)                       ║");
-                DebugLogger.INSTANCE.log("Trakt", "╚══════════════════════════════════════════════════════════════════╝");
-                DebugLogger.INSTANCE.log("Trakt", "  Show: " + showName);
-                
-                CinemetaClient cinemataClient = new CinemetaClient();
-                String imdbId = cinemataClient.searchImdbId(mPrefs.cinemataUrl, "series", showName, null);
-                
-                if (imdbId != null && !imdbId.isEmpty()) {
-                    DebugLogger.INSTANCE.log("Trakt", "  ✓ Cinemeta resolved IMDB: " + imdbId);
-                    
-                    // Update on UI thread
-                    runOnUiThread(() -> {
-                        updateTraktImdbId(imdbId, showName);
-                    });
-                } else {
-                    DebugLogger.INSTANCE.log("Trakt", "  ✗ Cinemeta returned no results for: " + showName);
-                }
-            } catch (Exception e) {
-                DebugLogger.INSTANCE.log("Trakt", "  ✗ Error fetching IMDB: " + e.getMessage());
-            }
-        });
+        // Identification is intentionally resolved before Trakt is initialized.
     }
     
     /**
@@ -4014,7 +4152,11 @@ public class PlayerActivity extends Activity {
     public void updateTraktImdbId(String imdbId, String cleanedTitle) {
         DebugLogger.INSTANCE.log("Trakt", "updateTraktImdbId called: " + imdbId + ", title: " + cleanedTitle);
         
-        // Also update local field for future scrobbler initializations
+        // Explicit IDs and newer video generations are authoritative.
+        if (currentImdbIdExplicit) {
+            DebugLogger.INSTANCE.log("Trakt", "Ignoring async IMDB update because an explicit ID is authoritative");
+            return;
+        }
         currentImdbId = imdbId;
         
         if (traktScrobbler != null) {
